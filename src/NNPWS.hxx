@@ -86,6 +86,11 @@ public:
      *  */
     void setPT(double p, double T);
 
+    void setTransportModels(const std::string& path_mu, const std::string& path_k) {
+        fast_mu_.load_from_json_file(path_mu, {1,2,3,4,5});
+        fast_k_.load_from_json_file(path_k, {1,2,3,4,5});
+    }
+
     /** \fn setPH
      * \brief  Set Pressure and Enthalpy and calculate g derivatives
      * \details Path to the neural network file should be set before, otherwise exception raised
@@ -100,7 +105,7 @@ public:
      * \param [in] double, density in  kg/m3
      * \param [in] double, internal energy in kJ/Kg
      *  */
-    //void setRhoE(double Rho, double e);
+    void setRhoE(double rho, double e);
 
     /** \fn setInputPair
      * \brief  Set the enum InputPair to specify input variables
@@ -179,7 +184,7 @@ public:
      * \details Should be called after loading of model and setting of input pair value
      * \param [out] double, the internal energy in kJ/kg
      *  */
-    double getInternalEnergy() const { if(valid_) return getEnthalpy() - p_ * getVolume();
+    double getInternalEnergy() const { if(valid_) return getEnthalpy() - 1000.0 * p_ * getVolume();
         throw std::runtime_error("use setPT() first"); }
 
     /** \fn getCp
@@ -218,17 +223,42 @@ public:
     double getKappa() const { if (valid_) return -getDensity() * getdV_dP();
         throw std::runtime_error("variable PT not set use setPT() first"); }    // 1/MPa
 
-    /* Load the model and compute many (P,T) pairs at once. output contain g derivatives and can be used to retrieve other fluid properties. Model is not loaded in order to save memory. */
+    double getViscosity() const { if (valid_) return std::exp(fast_mu_.compute(Regions_Boundaries::determine_region(T_, p_), p_, T_).G);
+        throw std::runtime_error("use setPT() first"); }    // Pa.s
+
+    double getThermalConductivity() const { if (valid_) return std::exp(fast_k_.compute(Regions_Boundaries::determine_region(T_, p_), p_, T_).G);
+        throw std::runtime_error("use setPT() first"); }    // W/(m.K)
+
+    /* Many (P,T) pairs at once: G and its derivatives for each point, from which the other fluid properties follow. NaN out of regions or out of domain. */
     static void compute_batch_PT(const std::vector<double>& p_list,
                                  const std::vector<double>& T_list,
-                                 std::vector<NNPWS>& results,
+                                 std::vector<FastResult>& results,
                                  const std::string& path_main_model);
 
+    /* Same from (P,h): T and G derivatives for each point. */
     static void compute_batch_PH(const std::vector<double>& p_list,
                                  const std::vector<double>& h_list,
-                                 std::vector<NNPWS>& results,
+                                 std::vector<double>& T_list,
+                                 std::vector<FastResult>& results,
                                  const std::string& path_main_model,
                                  const std::string& path_secondary_model);
+
+    /* Same from (rho,e): P, T and G derivatives for each point (.json models). */
+    static void compute_batch_RhoE(const std::vector<double>& rho_list,
+                                   const std::vector<double>& e_list,
+                                   std::vector<double>& p_list,
+                                   std::vector<double>& T_list,
+                                   std::vector<FastResult>& results,
+                                   const std::string& path_main_model,
+                                   const std::string& path_secondary_model);
+
+    /* Viscosity (Pa.s) and thermal conductivity (W/(m.K)) of many (P,T) pairs at once, NaN out of regions or out of domain (.json models). */
+    static void compute_batch_mu_k(const std::vector<double>& p_list,
+                                   const std::vector<double>& T_list,
+                                   std::vector<double>& mu_list,
+                                   std::vector<double>& k_list,
+                                   const std::string& path_mu_model,
+                                   const std::string& path_k_model);
 
     // Torch device only for torch batch
     static void setUseGPU(bool use_gpu) {
@@ -254,7 +284,8 @@ private:
     //For single calculations
     FastInference fast_engine_;           // TP from JSON
     FastInference fast_engine_backward_;  // PH from JSON
-
+    FastInference fast_mu_, fast_k_;      // MU and K from JSON
+    RhoEInference rhoe_engine_;
     FastResult g_derivatives_{};
 
     bool is_initialized_ = false;

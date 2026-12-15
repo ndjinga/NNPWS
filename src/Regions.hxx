@@ -17,6 +17,7 @@ public:
     // Constantes critiques
     static constexpr double Tc = 647.096; // Kelvin
     static constexpr double Pc = 22.064;  // MPa
+    static constexpr double Ps_623 = 16.5291642526045;  // MPa, Psat(623.15 K)
 
     // Équation de la pression de saturation (Psat) en fonction de T
     // Equation region 4 (Frontière entre Région 1 et 2)
@@ -55,6 +56,24 @@ public:
             0.10192970039326e-2
         };
         return n[1] + n[2] * T + n[3] * T * T;
+    }
+
+    // Température de saturation Tsat(P), équation 31 d'IF97
+    static double saturation_temperature(double P) {
+        constexpr double n[] = {0.0, 0.11670521452767e4, -0.72421316703206e6, -0.17073846940092e2, 0.12020824702470e5,
+                                -0.32325550322333e7, 0.14915108613530e2, -0.48232657361591e4, 0.40511340542057e6,
+                                -0.23855557567849, 0.65017534844798e3};
+        const double b = std::pow(P, 0.25);
+        const double E = b * b + n[3] * b + n[6], F = n[1] * b * b + n[4] * b + n[7], G = n[2] * b * b + n[5] * b + n[8];
+        const double D = 2.0 * G / (-F - std::sqrt(F * F - 4.0 * E * G));
+        return (n[10] + D - std::sqrt((n[10] + D) * (n[10] + D) - 4.0 * (n[9] + n[10] * D))) / 2.0;
+    }
+
+    // Température de la frontière 2-3 en fonction de P, équation 6 d'IF97
+    static double boundary_2_3_temperature(double P) { return 0.57254459862746e3 + std::sqrt((P - 0.13918839778870e2) / 0.10192970039326e-2); }
+
+    static bool is_region3_vapor(double T, double P) {
+        return P < Pc && (T >= Tc || P < saturation_pressure(T));
     }
 
     // Déterminer la région

@@ -7,6 +7,7 @@
 #include <cmath>
 #include <stdexcept>
 #include <algorithm>
+#include <utility>
 
 struct FastLayer {
     int rows = 0;
@@ -26,6 +27,8 @@ struct RegionData {
 
     std::vector<double> out_mean;
     std::vector<double> out_std;
+    double log_mean = 0.0, log_std = 0.0;
+    bool ignore_h = false;   // PH région 4 : T ne dépend que de P
 };
 
 struct FastResult {
@@ -37,8 +40,15 @@ struct FastResult {
     double d2G_dPdT;
 };
 
+struct Domain {
+    double T_min = -INFINITY, T_max = INFINITY, P_min = -INFINITY, P_max = INFINITY, P5_max = INFINITY, tol = 0.0;
+    bool contains(double T, double P) const { return T >= T_min && T <= T_max && P >= P_min && P <= P_max && (T <= 1073.15 || P <= P5_max); }
+    double clamp(double x, double lo, double hi) const { return (x < lo && x >= lo * (1.0 - tol)) ? lo : (x > hi && x <= hi * (1.0 + tol)) ? hi : x; }
+};
+
 class FastInference {
 public:
+    Domain domain;
     FastInference() = default;
     ~FastInference() = default;
 
@@ -48,10 +58,16 @@ public:
 
     FastResult compute(int region_id, double p, double T) const;
 
-    double compute_val(double p, double h) const;
+    void compute(int n, const double* p, const double* T, FastResult* out) const;
+    void compute(int n, const double* p, const double* T, double* G, bool exp = false) const;
+
+    double compute_val(double p, double h, const FastInference& pt) const;
+    void compute_val(int n, const double* p, const double* h, const FastInference& pt, double* T) const;
 
 private:
     std::map<int, RegionData> regions_map_;
+    template <class R> void batch(int n, const double* p, const double* T, R* out, bool e) const;
+    template <bool Full> FastResult scalar(int region_id, double p, double T) const;
 
     struct ThreadData {
         size_t cap = 0;
@@ -72,6 +88,27 @@ private:
     };
 
     static ThreadData& tls();
+};
+
+class RhoEInference {
+public:
+    void load(const std::string& json_path);
+    std::pair<double, double> compute(double rho, double e) const;
+    int region(double rho, double e) const;
+
+private:
+    struct Curve { double d0 = 0.0, d1 = 1.0; std::vector<double> c; double operator()(double x) const; };
+    struct Knots { std::vector<double> rho, e; double operator()(double r) const; };
+    struct Net { std::vector<FastLayer> layers; double operator()(double x0, double x1) const; };
+    struct Region { double in_mean[2], in_std[2], out_mean[2], out_std[2]; Net net[2]; };
+
+    std::map<int, Region> regions_;
+    bool public_ = false;
+    Curve liquid_, vapor_, hot_;
+    Knots saturation_, liquid_k_, dense_, hot_k_;
+    double tie_[2][2] = {};
+    Curve rho0_, t0_, p0_, rho1_, t1_, a_, b_, tsat_;
+    double anchor_p_ = 20.0, log_p_max_ = 0.0;
 };
 
 #endif

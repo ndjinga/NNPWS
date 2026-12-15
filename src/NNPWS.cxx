@@ -1,8 +1,44 @@
 #include "NNPWS.hxx"
+#include <map>
+#include <memory>
 
 #ifdef NNPWS_USE_OPENMP
   #include <omp.h>
 #endif
+
+#ifdef NNPWS_WITH_CUDA
+  #include "FastInferenceCuda.cuh"
+  #include "RhoEInferenceCuda.cuh"
+  #include <cmath>
+using Engine = gpu::FastInference;
+#else
+using Engine = FastInference;
+#endif
+
+template <class E>
+static const E& model(const std::string& path, bool secondary) {
+    static std::map<std::string, std::unique_ptr<E>> models;
+    std::unique_ptr<E>& eng = models[(secondary ? "PH " : "PT ") + path];
+    if (!eng) {
+        auto loaded = std::make_unique<E>();
+        if (secondary) loaded->load_secondary_from_json_file(path);
+        else loaded->load_from_json_file(path, {1,2,3,4,5});
+        eng = std::move(loaded);
+    }
+    return *eng;
+}
+
+template <class E>
+static const E& rhoe_model(const std::string& path) {
+    static std::map<std::string, std::unique_ptr<E>> models;
+    std::unique_ptr<E>& eng = models[path];
+    if (!eng) {
+        auto loaded = std::make_unique<E>();
+        loaded->load(path);
+        eng = std::move(loaded);
+    }
+    return *eng;
+}
 
 NNPWS::NNPWS(inputPair varnames) : inputPr_(varnames) {}
 
@@ -73,6 +109,7 @@ void NNPWS::setNeuralNetworks(const std::string& path_main_model,
             fast_engine_backward_.load_secondary_from_json_file(*path_secondary_model);
             path_secondary_model_ = *path_secondary_model;
         }
+        if (inputPr_ == RhoE) rhoe_engine_.load(path_secondary_model.value_or(""));
         return;
     }
 
@@ -97,6 +134,7 @@ void NNPWS::setNeuralNetworks(const std::string& path_main_model,
             fast_engine_backward_.load_secondary_from_json_file(path_secondary_model);
             path_secondary_model_ = path_secondary_model;
         }
+        if (inputPr_ == RhoE) rhoe_engine_.load(path_secondary_model);
         return;
     }
 
@@ -121,12 +159,20 @@ void NNPWS::setPH(double p, double h) {
     }
 }
 
+void NNPWS::setRhoE(double rho, double e) {
+    if (inputPr_ != RhoE) throw std::runtime_error("input pair != RhoE");
+    const std::pair<double, double> pT = rhoe_engine_.compute(rho, e);
+    const Domain& d = fast_engine_.domain;
+    setPT(d.clamp(pT.first, d.P_min, d.P_max), d.clamp(pT.second, d.T_min, d.T_max));
+}
+
 void NNPWS::calculateT() {
     valid_ = false;
     if (!is_initialized_) throw std::runtime_error("Models not set: call setNeuralNetworks()");
     if (inputPr_ != PH) throw std::runtime_error("input pair != PH");
 
-    T_ = fast_engine_backward_.compute_val(p_, h_);
+    const Domain& d = fast_engine_.domain;
+    T_ = d.clamp(fast_engine_backward_.compute_val(p_, h_, fast_engine_), d.T_min, d.T_max);
 }
 
 void NNPWS::calculateG_derivatives() {
@@ -135,6 +181,7 @@ void NNPWS::calculateG_derivatives() {
 
     const Region r = Regions_Boundaries::determine_region(T_, p_);
     if (r == out_of_regions) throw std::runtime_error("TP out of region");
+    if (!fast_engine_.domain.contains(T_, p_)) throw std::runtime_error("TP out of domain");
 
     g_derivatives_ = fast_engine_.compute((int)r, p_, T_);
 
@@ -146,37 +193,16 @@ void NNPWS::calculateG_derivatives() {
 
 void NNPWS::compute_batch_PT(const std::vector<double>& p_list,
                              const std::vector<double>& T_list,
-                             std::vector<NNPWS>& results,
+                             std::vector<FastResult>& results,
                              const std::string& path_main_model)
 {
     if (p_list.size() != T_list.size())
         throw std::invalid_argument("compute_batch_PT: P and T size mismatch");
 
     const size_t n = p_list.size();
-    results.clear();
-    results.resize(n, NNPWS(Undefined));
-
-    // JSON batch (CPU)
+    results.resize(n);
     if (ends_with(path_main_model, ".json")) {
-        FastInference eng;
-        eng.load_from_json_file(path_main_model, {1,2,3,4,5});
-
-#ifdef NNPWS_USE_OPENMP
-        #pragma omp parallel for schedule(static)
-#endif
-        for (size_t i = 0; i < n; ++i) {
-            const Region r = Regions_Boundaries::determine_region(T_list[i], p_list[i]);
-            if (r == out_of_regions) { results[i].valid_ = false; continue; }
-
-            try {
-                results[i].p_ = p_list[i];
-                results[i].T_ = T_list[i];
-                results[i].g_derivatives_ = eng.compute(r, p_list[i], T_list[i]);
-                results[i].valid_ = true;
-            } catch (...) {
-                results[i].valid_ = false;
-            }
-        }
+        model<Engine>(path_main_model, false).compute((int)n, p_list.data(), T_list.data(), results.data());
         return;
     }
 
@@ -193,12 +219,13 @@ void NNPWS::compute_batch_PT(const std::vector<double>& p_list,
 
     torch::Device device = getDevice();
     module_pt->to(device);
+    results.assign(n, FastResult{NAN, NAN, NAN, NAN, NAN, NAN});
 
     // Group indices by IAPWS region
     std::map<int, std::vector<size_t>> region_indices;
     for (size_t i = 0; i < n; ++i) {
         Region r = Regions_Boundaries::determine_region(T_list[i], p_list[i]);
-        if (r == out_of_regions) { results[i].valid_ = false; continue; }
+        if (r == out_of_regions) continue;
         region_indices[static_cast<int>(r)].push_back(i);
     }
 
@@ -227,25 +254,15 @@ void NNPWS::compute_batch_PT(const std::vector<double>& p_list,
             torch::Tensor out_cpu = out_dev.to(torch::kCPU);
 
             auto acc = out_cpu.accessor<double, 2>();
-            for (size_t k = 0; k < n_reg; ++k) {
-                const size_t i0 = indices[k];
-                NNPWS& obj = results[i0];
-
-                obj.valid_ = true;
-                obj.p_ = p_list[i0];
-                obj.T_ = T_list[i0];
-
-                obj.g_derivatives_ = FastResult{
+            for (size_t k = 0; k < n_reg; ++k)
+                results[indices[k]] = FastResult{
                     acc[k][0], acc[k][2], acc[k][1],
                     acc[k][5], acc[k][3], acc[k][4]
                 };
-            }
         } catch (const c10::Error& e) {
             std::cerr << "[NNPWS/Torch] batch failed for region " << reg_id << ": " << e.what() << "\n";
-            for (size_t idx : indices) results[idx].valid_ = false;
         }
     }
-    return;
 #else
     throw std::runtime_error("Built without Torch: compute_batch_PT requires JSON path.");
 #endif
@@ -253,7 +270,8 @@ void NNPWS::compute_batch_PT(const std::vector<double>& p_list,
 
 void NNPWS::compute_batch_PH(const std::vector<double>& p_list,
                              const std::vector<double>& h_list,
-                             std::vector<NNPWS>& results,
+                             std::vector<double>& T_list,
+                             std::vector<FastResult>& results,
                              const std::string& path_main_model,
                              const std::string& path_secondary_model)
 {
@@ -261,22 +279,11 @@ void NNPWS::compute_batch_PH(const std::vector<double>& p_list,
         throw std::invalid_argument("compute_batch_PH: P and H size mismatch");
 
     const size_t n = p_list.size();
-    results.clear();
-    results.resize(n, NNPWS(Undefined));
+    T_list.resize(n);
 
     // JSON batch: PH -> compute T list then call batch_PT JSON
     if (ends_with(path_main_model, ".json") && ends_with(path_secondary_model, ".json")) {
-        FastInference ph;
-        ph.load_secondary_from_json_file(path_secondary_model);
-
-        std::vector<double> T_list(n);
-
-#ifdef NNPWS_USE_OPENMP
-        #pragma omp parallel for schedule(static)
-#endif
-        for (size_t i = 0; i < n; ++i) {
-            T_list[i] = ph.compute_val(p_list[i], h_list[i]);
-        }
+        model<Engine>(path_secondary_model, true).compute_val((int)n, p_list.data(), h_list.data(), model<Engine>(path_main_model, false), T_list.data());
 
         compute_batch_PT(p_list, T_list, results, path_main_model);
         return;
@@ -313,7 +320,6 @@ void NNPWS::compute_batch_PH(const std::vector<double>& p_list,
     }
 
     torch::Tensor out_cpu = out_dev.to(torch::kCPU);
-    std::vector<double> T_list(n);
     if (out_cpu.dim() == 2) {
         auto out_acc = out_cpu.accessor<double, 2>();
         for (size_t i = 0; i < n; ++i) T_list[i] = out_acc[i][0];
@@ -323,8 +329,67 @@ void NNPWS::compute_batch_PH(const std::vector<double>& p_list,
     }
 
     compute_batch_PT(p_list, T_list, results, path_main_model);
-    return;
 #else
     throw std::runtime_error("Built without Torch: compute_batch_PH requires (.json,.json).");
 #endif
+}
+
+void NNPWS::compute_batch_RhoE(const std::vector<double>& rho_list,
+                               const std::vector<double>& e_list,
+                               std::vector<double>& p_list,
+                               std::vector<double>& T_list,
+                               std::vector<FastResult>& results,
+                               const std::string& path_main_model,
+                               const std::string& path_secondary_model)
+{
+    if (rho_list.size() != e_list.size())
+        throw std::invalid_argument("compute_batch_RhoE: rho and e size mismatch");
+    if (!ends_with(path_main_model, ".json") || !ends_with(path_secondary_model, ".json"))
+        throw std::runtime_error("compute_batch_RhoE: expected (.json,.json)");
+
+    const size_t n = rho_list.size();
+    p_list.resize(n);
+    T_list.resize(n);
+
+#ifdef NNPWS_WITH_CUDA
+    rhoe_model<gpu::RhoEInference>(path_secondary_model).compute((int)n, rho_list.data(), e_list.data(), model<gpu::FastInference>(path_main_model, false), p_list.data(), T_list.data());
+#else
+    const RhoEInference& rhoe = rhoe_model<RhoEInference>(path_secondary_model);
+    const Domain& d = model<FastInference>(path_main_model, false).domain;
+
+#ifdef NNPWS_USE_OPENMP
+    #pragma omp parallel for schedule(static)
+#endif
+    for (size_t i = 0; i < n; ++i) {
+        try {
+            const std::pair<double, double> pT = rhoe.compute(rho_list[i], e_list[i]);
+            p_list[i] = d.clamp(pT.first, d.P_min, d.P_max);
+            T_list[i] = d.clamp(pT.second, d.T_min, d.T_max);
+        } catch (...) {
+            p_list[i] = NAN;
+            T_list[i] = NAN;
+        }
+    }
+#endif
+
+    compute_batch_PT(p_list, T_list, results, path_main_model);
+}
+
+void NNPWS::compute_batch_mu_k(const std::vector<double>& p_list,
+                               const std::vector<double>& T_list,
+                               std::vector<double>& mu_list,
+                               std::vector<double>& k_list,
+                               const std::string& path_mu_model,
+                               const std::string& path_k_model)
+{
+    if (p_list.size() != T_list.size())
+        throw std::invalid_argument("compute_batch_mu_k: P and T size mismatch");
+    if (!ends_with(path_mu_model, ".json") || !ends_with(path_k_model, ".json"))
+        throw std::runtime_error("compute_batch_mu_k: expected (.json,.json)");
+
+    const size_t n = p_list.size();
+    mu_list.resize(n);
+    k_list.resize(n);
+    model<Engine>(path_mu_model, false).compute((int)n, p_list.data(), T_list.data(), mu_list.data(), true);
+    model<Engine>(path_k_model, false).compute((int)n, p_list.data(), T_list.data(), k_list.data(), true);
 }
