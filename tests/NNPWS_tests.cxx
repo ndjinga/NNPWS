@@ -66,15 +66,10 @@ static const std::string MODEL_MU_JSON = "../resources/models/MU/DNN_MU_PUBLIC.j
 static const std::string MODEL_K_JSON = "../resources/models/K/DNN_K_PUBLIC.json";
 static const std::string MODEL_RHOE_JSON = "../resources/models/RHO_E/DNN_RhoE_PUBLIC.json";
 
-// Optional: only used if NNPWS_WITH_TORCH is ON
-static const std::string MODEL_TP_PT = "../resources/models/PT/DNN_TP_PUBLIC.pt";
-
-#ifdef NNPWS_WITH_TORCH
-static const std::string& BATCH_TP_MODEL = MODEL_TP_PT;
-static const char* BATCH_BACKEND_LABEL = "Torch";
+#ifdef NNPWS_WITH_CUDA
+static const char* BATCH_BACKEND_LABEL = "CUDA";
 #else
-static const std::string& BATCH_TP_MODEL = MODEL_TP_JSON;
-static const char* BATCH_BACKEND_LABEL = "JSON";
+static const char* BATCH_BACKEND_LABEL = "CPU";
 #endif
 
 #define EXPECT_THROW(stmt) \
@@ -280,7 +275,7 @@ TEST(Systeme, BatchConsistencyPT) {
     const std::vector<double> T = {300.0, 600.0, 400.0, 700.0};
     std::vector<FastResult> res;
 
-    NNPWS::compute_batch_PT(P, T, res, BATCH_TP_MODEL);
+    NNPWS::compute_batch_PT(P, T, res, MODEL_TP_JSON);
 
     for(size_t i=0; i<P.size(); ++i) {
         nnpwsPT.setPT(P.at(i), T.at(i));
@@ -312,7 +307,6 @@ TEST(Systeme, BatchConsistencyPH) {
 
 // PERFORMANCE BENCHMARKS
 TEST(Performance, SpeedTest) {
-    NNPWS::setUseGPU(true);
     const int N_SAMPLES = 1000000;
     std::cout << "\n\n" << COL_CYAN << "[BENCHMARK] Generating " << N_SAMPLES << " points..." << COL_RESET << std::endl;
 
@@ -388,7 +382,7 @@ TEST(Performance, SpeedTest) {
 
     // Batch 1 thread
     start = Clock::now();
-    NNPWS::compute_batch_PT(P_vec, T_vec, batch_results, BATCH_TP_MODEL);
+    NNPWS::compute_batch_PT(P_vec, T_vec, batch_results, MODEL_TP_JSON);
     end = Clock::now();
     duration_Batch_noOMP = std::chrono::duration<double>(end - start).count();
 
@@ -399,7 +393,7 @@ TEST(Performance, SpeedTest) {
     // Batch max threads
     batch_results.clear();
     start = Clock::now();
-    NNPWS::compute_batch_PT(P_vec, T_vec, batch_results, BATCH_TP_MODEL);
+    NNPWS::compute_batch_PT(P_vec, T_vec, batch_results, MODEL_TP_JSON);
     end = Clock::now();
     duration_Batch_OMP = std::chrono::duration<double>(end - start).count();
 
@@ -459,7 +453,6 @@ TEST(Performance, SpeedTest) {
 }
 
 int main(int argc, char** argv) {
-    NNPWS::setUseGPU(true);
 
     std::string filter = (argc > 1) ? argv[1] : "";
     if (!filter.empty()) std::cout << ">>> FILTRE: " << filter << std::endl;

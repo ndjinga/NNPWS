@@ -12,12 +12,6 @@
 #include "FastInference.hxx"
 #include "Regions.hxx"
 
-#ifdef NNPWS_WITH_TORCH
-    #include <torch/script.h>
-    #include <torch/cuda.h>
-    #include "ModelLoader.hxx"
-#endif
-
 enum inputPair { PT, PH, RhoE, Undefined };
 
 class NNPWS {
@@ -260,26 +254,6 @@ public:
                                    const std::string& path_mu_model,
                                    const std::string& path_k_model);
 
-    // Torch device only for torch batch
-    static void setUseGPU(bool use_gpu) {
-#ifdef NNPWS_WITH_TORCH
-        if (use_gpu && torch::cuda::is_available()) {
-            target_device_ = torch::kCUDA;
-            std::cout << "[NNPWS] GPU enabled (CUDA)\n";
-        } else {
-            target_device_ = torch::kCPU;
-            std::cout << "[NNPWS] CPU enabled\n";
-        }
-#else
-        (void)use_gpu;
-        std::cout << "[NNPWS] Built without Torch: setUseGPU() is a no-op\n";
-#endif
-    }
-
-#ifdef NNPWS_WITH_TORCH
-    static torch::Device getDevice() { return target_device_; }
-#endif
-
 private:
     //For single calculations
     FastInference fast_engine_;           // TP from JSON
@@ -290,10 +264,6 @@ private:
 
     bool is_initialized_ = false;
     bool valid_ = false;
-
-#ifdef NNPWS_WITH_TORCH
-    static inline torch::Device target_device_ = torch::kCPU;
-#endif
 
     double h_ = 0.0;
     double p_ = 0.0;

@@ -13,39 +13,24 @@ option (NNPWS_WITH_TESTS            "Build and run NNPWS example tests" ON)
 option (NNPWS_WITH_DOCUMENTATION    "Generate NNPWS documentation" ON)
 option (USE_OPENMP                  "Activate CPU acceleration" ON)
 
-# NEW: Torch optional (only for batch .pt)
-option (NNPWS_WITH_TORCH            "Enable libtorch backend (TorchScript + batch)" ON)
-
-# CUDA optional (batch .json on the GPU, without libtorch)
+# CUDA optional
 option (NNPWS_WITH_CUDA             "Run the batch functions on the GPU (.json models)" OFF)
 
 set (PYTHON_ROOT_DIR          OFF CACHE STRING "Python library path" )
-set (TORCH_INSTALL_PREFIX     OFF CACHE STRING "Libtorch library path" )
 
-list (APPEND CMAKE_MODULE_PATH "${NNPWS_SOURCE_DIR}/cmake" "${TORCH_INSTALL_PREFIX}/share/cmake")
+list (APPEND CMAKE_MODULE_PATH "${NNPWS_SOURCE_DIR}/cmake")
 
 set(MY_SOURCES
         src/NNPWS.cxx
         src/FastInference.cxx
 )
 
-# Torch-only loader
-if(NNPWS_WITH_TORCH)
-    list(APPEND MY_SOURCES src/ModelLoader.cxx)
-endif()
-
 set(MY_HEADERS
         src
 )
 
-if(NNPWS_WITH_TORCH)
-    find_package(Torch REQUIRED)
-    add_compile_definitions(NNPWS_WITH_TORCH)
-    set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} ${TORCH_CXX_FLAGS}")
-endif()
-
 if(NNPWS_WITH_CUDA)
-    if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
+    if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES AND CMAKE_VERSION VERSION_GREATER_EQUAL 3.24)
         set(CMAKE_CUDA_ARCHITECTURES native)
     endif()
     enable_language(CUDA)
@@ -57,11 +42,6 @@ endif()
 
 add_library(NNPWSLib SHARED ${MY_SOURCES})
 target_include_directories(NNPWSLib PUBLIC ${MY_HEADERS})
-
-if(NNPWS_WITH_TORCH)
-    target_link_libraries(NNPWSLib PUBLIC "${TORCH_LIBRARIES}")
-    target_include_directories(NNPWSLib PUBLIC ${TORCH_INCLUDE_DIRS})
-endif()
 
 if(USE_OPENMP)
     find_package(OpenMP)

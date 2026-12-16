@@ -160,38 +160,8 @@ int main(int argc, char** argv) {
         }
     }
 
-#ifdef NNPWS_WITH_TORCH
-    NNPWS::setUseGPU(true);
-    const std::string pt_torch = M + "PT/DNN_TP_" + D + ".pt";
-    const std::string device = NNPWS::getDevice().is_cuda() ? "GPU" : "CPU";
-    const int n_gpu = argc > 4 ? std::stoi(argv[4]) : 1000000;
-    std::printf("\n%-34s %11s %12s %14s %7s\n", "Calcul (libtorch, 3e appel)", "Temps (s)", "us/point", "points/s", "Échecs");
-        for (int m = std::min(1000, n_gpu); ; m = std::min(m * 10, n_gpu)) {
-        std::vector<double> Pm(m), Tm(m);
-        for (int i = 0; i < m; ++i) { Tm[i] = uT(gen); Pm[i] = uP(gen); }
-        double s = 0.0;
-        int fail = 0;
-        try {
-            for (int rep = 0; rep < 3; ++rep) {
-                std::vector<FastResult> r;
-                const auto t0 = std::chrono::steady_clock::now();
-                NNPWS::compute_batch_PT(Pm, Tm, r, pt_torch);
-                s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-                fail = 0;
-                for (const FastResult& o : r) fail += std::isnan(o.G);
-            }
-        } catch (const std::exception& e) {
-            std::printf("compute_batch_PT %s, %d pts : arrêt (%s)\n", device.c_str(), m, e.what());
-            break;
-        }
-        const std::string name = "compute_batch_PT " + device + ", " + std::to_string(m) + " pts";
-        std::printf("%-34s %11.3f %12.3f %14.0f %7d\n", name.c_str(), s, 1e6 * s / m, m / s, fail);
-        if (m == n_gpu) break;
-    }
-#endif
-
 #ifdef NNPWS_WITH_CUDA
-    // CUDA : comme la section libtorch (de 1000 à n_gpu points, 3e appel)
+    // CUDA : de 1000 à n_gpu points, 3e appel
     {
         const int n_gpu = argc > 4 ? std::stoi(argv[4]) : 1000000;
         std::printf("\n%-40s %11s %12s %14s %7s\n", "Calcul (CUDA, 3e appel)", "Temps (s)", "us/point", "points/s", "Échecs");

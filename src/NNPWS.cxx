@@ -197,74 +197,12 @@ void NNPWS::compute_batch_PT(const std::vector<double>& p_list,
 {
     if (p_list.size() != T_list.size())
         throw std::invalid_argument("compute_batch_PT: P and T size mismatch");
+    if (!ends_with(path_main_model, ".json"))
+        throw std::runtime_error("compute_batch_PT: expected .json");
 
     const size_t n = p_list.size();
     results.resize(n);
-    if (ends_with(path_main_model, ".json")) {
-        model<Engine>(path_main_model, false).compute((int)n, p_list.data(), T_list.data(), results.data());
-        return;
-    }
-
-#ifdef NNPWS_WITH_TORCH
-    // Torch batch if .pt is provided
-    if (!ends_with(path_main_model, ".pt"))
-        throw std::runtime_error("compute_batch_PT: expected .json or .pt path");
-
-    if (!ModelLoader::instance().load(path_main_model))
-        throw std::runtime_error("Torch model load failed: " + path_main_model);
-
-    auto module_pt = ModelLoader::instance().get_model(path_main_model);
-    if (!module_pt) throw std::runtime_error("Torch model null: " + path_main_model);
-
-    torch::Device device = getDevice();
-    module_pt->to(device);
-    results.assign(n, FastResult{NAN, NAN, NAN, NAN, NAN, NAN});
-
-    // Group indices by IAPWS region
-    std::map<int, std::vector<size_t>> region_indices;
-    for (size_t i = 0; i < n; ++i) {
-        Region r = Regions_Boundaries::determine_region(T_list[i], p_list[i]);
-        if (r == out_of_regions) continue;
-        region_indices[static_cast<int>(r)].push_back(i);
-    }
-
-    for (auto const& [reg_id, indices] : region_indices) {
-        const size_t n_reg = indices.size();
-        if (n_reg == 0) continue;
-
-        std::vector<double> flat_input;
-        flat_input.reserve(n_reg * 2);
-
-        for (size_t idx : indices) {
-            flat_input.push_back(T_list[idx]); // T
-            flat_input.push_back(p_list[idx]); // P
-        }
-
-        torch::Tensor input_cpu = torch::tensor(flat_input, torch::dtype(torch::kDouble)).reshape({static_cast<long>(n_reg), 2});
-        torch::Tensor input_dev = input_cpu.to(device).detach();
-        input_dev.set_requires_grad(true);
-
-        try {
-            std::vector<torch::jit::IValue> inputs;
-            inputs.emplace_back(input_dev);
-            inputs.emplace_back(reg_id);
-
-            torch::Tensor out_dev = module_pt->get_method("compute_derivatives_batch")(inputs).toTensor();
-            torch::Tensor out_cpu = out_dev.to(torch::kCPU);
-
-            auto acc = out_cpu.accessor<double, 2>();
-            for (size_t k = 0; k < n_reg; ++k)
-                results[indices[k]] = FastResult{
-                    acc[k][0], acc[k][2], acc[k][1],
-                    acc[k][5], acc[k][3], acc[k][4]
-                };
-        } catch (const c10::Error& e) {
-            std::cerr << "[NNPWS/Torch] batch failed for region " << reg_id << ": " << e.what() << "\n";
-        }
-    }
-#else
-    throw std::runtime_error("Built without Torch: compute_batch_PT requires JSON path.");
-#endif
+    model<Engine>(path_main_model, false).compute((int)n, p_list.data(), T_list.data(), results.data());
 }
 
 void NNPWS::compute_batch_PH(const std::vector<double>& p_list,
@@ -276,61 +214,13 @@ void NNPWS::compute_batch_PH(const std::vector<double>& p_list,
 {
     if (p_list.size() != h_list.size())
         throw std::invalid_argument("compute_batch_PH: P and H size mismatch");
+    if (!ends_with(path_main_model, ".json") || !ends_with(path_secondary_model, ".json"))
+        throw std::runtime_error("compute_batch_PH: expected (.json,.json)");
 
     const size_t n = p_list.size();
     T_list.resize(n);
-
-    // JSON batch: PH -> compute T list then call batch_PT JSON
-    if (ends_with(path_main_model, ".json") && ends_with(path_secondary_model, ".json")) {
-        model<Engine>(path_secondary_model, true).compute_val((int)n, p_list.data(), h_list.data(), model<Engine>(path_main_model, false), T_list.data());
-
-        compute_batch_PT(p_list, T_list, results, path_main_model);
-        return;
-    }
-
-#ifdef NNPWS_WITH_TORCH
-
-    if (!ends_with(path_main_model, ".pt") || !ends_with(path_secondary_model, ".pt"))
-        throw std::runtime_error("compute_batch_PH: expected (.json,.json) or (.pt,.pt)");
-
-    if (!ModelLoader::instance().load(path_secondary_model))
-        throw std::runtime_error("Torch PH load failed: " + path_secondary_model);
-
-    auto model_ph = ModelLoader::instance().get_model(path_secondary_model);
-    if (!model_ph) throw std::runtime_error("Torch PH model null");
-
-    torch::Device device = getDevice();
-    model_ph->to(device);
-
-    torch::Tensor input_cpu = torch::empty({(long)n, 2}, torch::TensorOptions().dtype(torch::kDouble).device(torch::kCPU));
-    auto input_acc = input_cpu.accessor<double, 2>();
-    for (size_t i = 0; i < n; ++i) {
-        input_acc[i][0] = h_list[i]; // H
-        input_acc[i][1] = p_list[i]; // P
-    }
-
-    torch::Tensor input_dev = input_cpu.to(device);
-    torch::Tensor out_dev;
-    {
-        torch::NoGradGuard ng;
-        std::vector<torch::jit::IValue> in;
-        in.emplace_back(input_dev);
-        out_dev = model_ph->forward(in).toTensor();
-    }
-
-    torch::Tensor out_cpu = out_dev.to(torch::kCPU);
-    if (out_cpu.dim() == 2) {
-        auto out_acc = out_cpu.accessor<double, 2>();
-        for (size_t i = 0; i < n; ++i) T_list[i] = out_acc[i][0];
-    } else {
-        auto out_acc = out_cpu.accessor<double, 1>();
-        for (size_t i = 0; i < n; ++i) T_list[i] = out_acc[i];
-    }
-
+    model<Engine>(path_secondary_model, true).compute_val((int)n, p_list.data(), h_list.data(), model<Engine>(path_main_model, false), T_list.data());
     compute_batch_PT(p_list, T_list, results, path_main_model);
-#else
-    throw std::runtime_error("Built without Torch: compute_batch_PH requires (.json,.json).");
-#endif
 }
 
 void NNPWS::compute_batch_RhoE(const std::vector<double>& rho_list,
