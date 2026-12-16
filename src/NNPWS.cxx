@@ -8,7 +8,6 @@
 
 #ifdef NNPWS_WITH_CUDA
   #include "FastInferenceCuda.cuh"
-  #include "RhoEInferenceCuda.cuh"
   #include <cmath>
 using Engine = gpu::FastInference;
 #else
