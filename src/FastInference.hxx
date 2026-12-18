@@ -66,6 +66,8 @@ public:
 
 private:
     std::map<int, RegionData> regions_map_;
+    int newton_ = 0;   // PH : bit r = 1 si T de la région r reçoit un pas de Newton du modèle PT (clé "newton" du JSON)
+    double refine(int r, double p, double h, double T, const FastInference& pt) const;
     template <class R> void batch(int n, const double* p, const double* T, R* out, bool e) const;
     template <bool Full> FastResult scalar(int region_id, double p, double T) const;
 

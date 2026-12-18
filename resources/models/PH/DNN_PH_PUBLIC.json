@@ -1,5 +1,6 @@
 {
   "format": "torch_mlp_multi_region_with_norms_v2",
+  "newton": [1, 2],
   "models": {
     "1": {
       "input_norm": {

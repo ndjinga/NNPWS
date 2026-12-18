@@ -79,9 +79,10 @@ private:
     double* d_params_ = nullptr;
     float* d_params_f_ = nullptr;
 
+    int newton_ = 0;   // PH : bit r = 1 si T de la région r reçoit un pas de Newton du modèle PT (clé "newton" du JSON)
+
     void upload_model();
     void run(int n, const double* p, const double* T, bool derivatives) const;
-    void launch(int n, const double* x, bool mixed, bool derivatives) const;
 
     struct ThreadData {
         int cap = 0;
@@ -99,11 +100,13 @@ private:
         int cap_ph = 0;
         double* Tb = nullptr;
         FastResult* hb = nullptr;
+        int* reg = nullptr;
         void ensure(int n);
         void ensure_ph(int n);
         void release();
     };
     mutable ThreadData ws_;
+    void launch(ThreadData& ws, int n, const double* x, bool mixed, bool derivatives, int double_nets = 0) const;
 };
 
 struct RhoEData {

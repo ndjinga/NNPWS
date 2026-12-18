@@ -119,6 +119,8 @@ void FastInference::load_secondary_from_json_file(const std::string& json_path) 
     f >> root;
 
     const json& models = root.at("models");
+    newton_ = 0;
+    for (int r : root.value("newton", std::vector<int>{})) newton_ |= 1 << r;
     if (!models.contains("0")) { load_from_json_file(json_path, {1,2,3,4,5}); return; }   // PH par régions
 
     model_ = ModelData{};
@@ -315,7 +317,7 @@ void FastInference::ThreadData::release() {
     cudaFree(p); cudaFree(T); cudaFree(h); cudaFree(out);
     cudaFree(net); cudaFree(net_sorted); cudaFree(index); cudaFree(index_sorted);
     cudaFree(start); cudaFree(sort_tmp);
-    cudaFree(Tb); cudaFree(hb);
+    cudaFree(Tb); cudaFree(hb); cudaFree(reg);
     *this = ThreadData{};
 }
 
@@ -329,21 +331,21 @@ void FastInference::run(int n, const double* p, const double* T, bool derivative
     const int blocks_n = (n + threads - 1) / threads;
     net_kernel<<<blocks_n, threads>>>(d_model_, n, ws_.p, ws_.T, ws_.net, ws_.index, ws_.out);
     check(cudaGetLastError());
-    launch(n, ws_.T, precision_ == Precision::Mixed, derivatives);
+    launch(ws_, n, ws_.T, precision_ == Precision::Mixed, derivatives);
 }
 
 // Calcule chaque point avec son réseau (ws_.net), les points étant triés par réseau ; x : T, ou h pour le modèle (P, h)
-void FastInference::launch(int n, const double* x, bool mixed, bool derivatives) const {
+void FastInference::launch(ThreadData& ws, int n, const double* x, bool mixed, bool derivatives, int double_nets) const {
     const int blocks_n = (n + 255) / 256;
     static_assert(MAX_NETS < 16, "les numéros de réseau (0 à MAX_NETS) doivent tenir sur 4 bits");
-    size_t sort_bytes = ws_.sort_tmp_bytes;
-    check(cub::DeviceRadixSort::SortPairs(ws_.sort_tmp, sort_bytes, ws_.net, ws_.net_sorted, ws_.index, ws_.index_sorted, n, 0, 4));
+    size_t sort_bytes = ws.sort_tmp_bytes;
+    check(cub::DeviceRadixSort::SortPairs(ws.sort_tmp, sort_bytes, ws.net, ws.net_sorted, ws.index, ws.index_sorted, n, 0, 4));
 
-    check(cudaMemset(ws_.start, 0xFF, (MAX_NETS + 1) * sizeof(int)));
-    start_kernel<<<blocks_n, 256>>>(n, ws_.net_sorted, ws_.start);
+    check(cudaMemset(ws.start, 0xFF, (MAX_NETS + 1) * sizeof(int)));
+    start_kernel<<<blocks_n, 256>>>(n, ws.net_sorted, ws.start);
     check(cudaGetLastError());
     int start[MAX_NETS + 1];
-    check(cudaMemcpy(start, ws_.start, sizeof(start), cudaMemcpyDeviceToHost));
+    check(cudaMemcpy(start, ws.start, sizeof(start), cudaMemcpyDeviceToHost));
 
     for (int net = 0; net < model_.n_nets; ++net) {
         if (start[net] < 0) continue;
@@ -351,17 +353,18 @@ void FastInference::launch(int n, const double* x, bool mixed, bool derivatives)
         for (int k = net + 1; k <= MAX_NETS; ++k)
             if (start[k] >= 0) { end = start[k]; break; }
         const int m = end - start[net];
-        const int* index = ws_.index_sorted + start[net];
+        const int* index = ws.index_sorted + start[net];
 
         const int blocks = (m + NP - 1) / NP;
-        if (mixed && derivatives)
-            compute_kernel<float, 2><<<blocks, MAX_WIDTH>>>(d_model_, net, d_params_f_, d_params_, m, index, ws_.p, x, ws_.out);
-        else if (mixed)
-            compute_kernel<float, 0><<<blocks, MAX_WIDTH>>>(d_model_, net, d_params_f_, d_params_, m, index, ws_.p, x, ws_.out);
+        const bool mix = mixed && !(double_nets >> net & 1);
+        if (mix && derivatives)
+            compute_kernel<float, 2><<<blocks, MAX_WIDTH>>>(d_model_, net, d_params_f_, d_params_, m, index, ws.p, x, ws.out);
+        else if (mix)
+            compute_kernel<float, 0><<<blocks, MAX_WIDTH>>>(d_model_, net, d_params_f_, d_params_, m, index, ws.p, x, ws.out);
         else if (derivatives)
-            compute_kernel<double, 2><<<blocks, MAX_WIDTH>>>(d_model_, net, d_params_, d_params_, m, index, ws_.p, x, ws_.out);
+            compute_kernel<double, 2><<<blocks, MAX_WIDTH>>>(d_model_, net, d_params_, d_params_, m, index, ws.p, x, ws.out);
         else
-            compute_kernel<double, 0><<<blocks, MAX_WIDTH>>>(d_model_, net, d_params_, d_params_, m, index, ws_.p, x, ws_.out);
+            compute_kernel<double, 0><<<blocks, MAX_WIDTH>>>(d_model_, net, d_params_, d_params_, m, index, ws.p, x, ws.out);
         check(cudaGetLastError());
     }
 }
@@ -390,7 +393,7 @@ void FastInference::compute(int n, const double* p, const double* T, double* G, 
 
 constexpr int N_BOUND = 5;
 
-__global__ static void boundary_kernel(int n, const double* p, double* Tb, int* index) {
+__global__ static void boundary_kernel(int n, const double* p, double* Tb, int* index, int* key) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
     const double P = p[i];
@@ -402,6 +405,7 @@ __global__ static void boundary_kernel(int n, const double* p, double* Tb, int* 
     Tb[3 * n + i] = Ts - 1e-6;
     Tb[4 * n + i] = Ts + 1e-6;
     index[i] = i;
+    key[i] = P > Regions_Boundaries::Ps_623 && P < Regions_Boundaries::Pc ? 0 : 1;   // 0 : les frontières 3 et 4 servent
 }
 
 // Région IF97 de (P, h), comme _Bound_Ph d'iapws ; les enthalpies des frontières viennent du modèle PT
@@ -419,21 +423,76 @@ __device__ static int ph_region(int i, int n, double p, double h, const double* 
     return h <= h_pt(2) ? 2 : 5;
 }
 
-__global__ static void ph_net_kernel(const ModelData* model, int n, const double* p, const double* h, const double* Tb, const FastResult* hb, int* net_of_point, int* index, FastResult* out) {
+__global__ static void ph_net_kernel(const ModelData* model, int n, const double* p, const double* h, const double* Tb, const FastResult* hb, int* net_of_point, int* index, FastResult* out, int* reg) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
-    const int net = model->net_of_region[model->net_of_region[0] >= 0 ? 0 : ph_region(i, n, p[i], h[i], Tb, hb)];
+    const int r = model->net_of_region[0] >= 0 ? 0 : ph_region(i, n, p[i], h[i], Tb, hb);
+    const int net = model->net_of_region[r];
     if (net < 0) out[i].G = NAN;
+    net_of_point[i] = net >= 0 ? net : MAX_NETS;
+    index[i] = i;
+    reg[i] = r;
+}
+
+// T ramené dans la région r choisie en (P, h), pour que le calcul en (P, T) qui suit reste dans cette région
+__device__ static double bound(int r, bool vapor, double p, double T) {
+    const double e = 1e-6, Ts = p < Regions_Boundaries::Pc ? Regions_Boundaries::saturation_temperature(p) : 0.0;
+    const bool low = p <= Regions_Boundaries::Ps_623;
+    double lo = -INFINITY, hi = INFINITY;
+    if (r == 1) hi = (low ? Ts : 623.15) - e;
+    else if (r == 2) { lo = (low ? Ts : Regions_Boundaries::boundary_2_3_temperature(p)) + e; hi = 1073.15; }
+    else if (r == 3) {
+        lo = 623.15 + e; hi = Regions_Boundaries::boundary_2_3_temperature(p) - e;
+        if (Ts > 623.15) { if (vapor) lo = Ts + e; else hi = Ts - e; }
+    }
+    else if (r == 5) lo = 1073.15 + e;
+    return T < lo ? lo : T > hi ? hi : T;
+}
+
+// Région 3 : côté vapeur si h dépasse l'enthalpie du liquide saturé (frontière 3 de ph_region)
+__device__ static bool vapor_side(int r, int i, int n, double p, double h, const double* Tb, const FastResult* hb) {
+    if (r != 3 || p >= Regions_Boundaries::Pc || p <= Regions_Boundaries::Ps_623) return false;
+    const FastResult& g = hb[3 * n + i];
+    return h > g.G - Tb[3 * n + i] * g.dG_dT;
+}
+
+// T du réseau (P, h) borné à sa région ; si Newton dans cette région (bit r de newton), réseau PT de la région, sinon T final
+__global__ static void bound_kernel(const ModelData* pt, int n, const double* p, const double* h, const double* Tb, const FastResult* hb,
+                                    const int* reg, const FastResult* out, double* T, int newton, int* net_of_point, int* index) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const int r = reg[i];
+    const bool ok = r >= 1 && r <= 5 && r != 4 && !isnan(out[i].G);
+    const bool v = ok && vapor_side(r, i, n, p[i], h[i], Tb, hb);
+    const double t = ok ? bound(r, v, p[i], out[i].G) : out[i].G;
+    const bool nw = ok && (newton >> r & 1);
+    T[i] = nw ? t : pt->domain.clamp(t, pt->domain.T_min, pt->domain.T_max);
+    const int net = nw ? pt->net_of_region[r == 3 && v && pt->net_of_region[6] >= 0 ? 6 : r] : -1;
     net_of_point[i] = net >= 0 ? net : MAX_NETS;
     index[i] = i;
 }
 
+// Un pas de Newton sur h(P, T) = h, avec G et ses dérivées du modèle PT en T (dans out)
+__global__ static void newton_kernel(const ModelData* pt, int n, const double* p, const double* h, const double* Tb, const FastResult* hb,
+                                     const int* reg, const int* net_of_point, const FastResult* out, double* T) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    double t = T[i];
+    if (net_of_point[i] < MAX_NETS) {
+        const int r = reg[i];
+        const FastResult& g = out[i];
+        t = bound(r, vapor_side(r, i, n, p[i], h[i], Tb, hb), p[i], t + (h[i] - (g.G - t * g.dG_dT)) / (-t * g.d2G_dT2));
+    }
+    T[i] = pt->domain.clamp(t, pt->domain.T_min, pt->domain.T_max);
+}
+
 void FastInference::ThreadData::ensure_ph(int n) {
     if (cap_ph >= n) return;
-    cudaFree(Tb); cudaFree(hb);
-    Tb = nullptr; hb = nullptr; cap_ph = 0;
+    cudaFree(Tb); cudaFree(hb); cudaFree(reg);
+    Tb = nullptr; hb = nullptr; reg = nullptr; cap_ph = 0;
     check(cudaMalloc(&Tb, (size_t)N_BOUND * n * sizeof(double)));
     check(cudaMalloc(&hb, (size_t)N_BOUND * n * sizeof(FastResult)));
+    check(cudaMalloc(&reg, n * sizeof(int)));
     cap_ph = n;
 }
 
@@ -448,11 +507,20 @@ void FastInference::compute_val(int n, const double* p, const double* h, const F
     const int threads = 256;
     const int blocks = (n + threads - 1) / threads;
 
-    boundary_kernel<<<blocks, threads>>>(n, ws_.p, ws_.Tb, ws_.index);
+    boundary_kernel<<<blocks, threads>>>(n, ws_.p, ws_.Tb, ws_.index, ws_.net);
     check(cudaGetLastError());
 
     const int* nr = pt.model_.net_of_region;
     const int net_of_bound[N_BOUND] = {nr[1], nr[2], nr[2], nr[3], nr[6] >= 0 ? nr[6] : nr[3]};
+    int n3 = 0;   // frontières 3 et 4 : les n3 points où Ps_623 < P < Pc, en tête de ws_.index_sorted
+    if (nr[3] >= 0) {
+        size_t sort_bytes = ws_.sort_tmp_bytes;
+        check(cub::DeviceRadixSort::SortPairs(ws_.sort_tmp, sort_bytes, ws_.net, ws_.net_sorted, ws_.index, ws_.index_sorted, n, 0, 1));
+        check(cudaMemset(ws_.start, 0xFF, (MAX_NETS + 1) * sizeof(int)));
+        start_kernel<<<blocks, threads>>>(n, ws_.net_sorted, ws_.start);
+        check(cudaMemcpy(&n3, ws_.start + 1, sizeof(int), cudaMemcpyDeviceToHost));
+        if (n3 < 0) n3 = n;
+    }
     for (int s = 0; s < N_BOUND; ++s) {
         const double* Ts = ws_.Tb + (size_t)s * n;
         FastResult* hs = ws_.hb + (size_t)s * n;
@@ -460,18 +528,29 @@ void FastInference::compute_val(int n, const double* p, const double* h, const F
             check(cudaMemset(hs, 0xFF, n * sizeof(FastResult)));
             continue;
         }
+        const int m = s < 3 ? n : n3;
+        const int* index = s < 3 ? ws_.index : ws_.index_sorted;
+        if (m == 0) continue;
         if (pt.precision_ == Precision::Mixed)
-            compute_kernel<float, 1><<<(n + NP - 1) / NP, MAX_WIDTH>>>(pt.d_model_, net_of_bound[s], pt.d_params_f_, pt.d_params_, n, ws_.index, ws_.p, Ts, hs);
+            compute_kernel<float, 1><<<(m + NP - 1) / NP, MAX_WIDTH>>>(pt.d_model_, net_of_bound[s], pt.d_params_f_, pt.d_params_, m, index, ws_.p, Ts, hs);
         else
-            compute_kernel<double, 1><<<(n + NP - 1) / NP, MAX_WIDTH>>>(pt.d_model_, net_of_bound[s], pt.d_params_, pt.d_params_, n, ws_.index, ws_.p, Ts, hs);
+            compute_kernel<double, 1><<<(m + NP - 1) / NP, MAX_WIDTH>>>(pt.d_model_, net_of_bound[s], pt.d_params_, pt.d_params_, m, index, ws_.p, Ts, hs);
         check(cudaGetLastError());
     }
 
-    ph_net_kernel<<<blocks, threads>>>(d_model_, n, ws_.p, ws_.h, ws_.Tb, ws_.hb, ws_.net, ws_.index, ws_.out);
+    ph_net_kernel<<<blocks, threads>>>(d_model_, n, ws_.p, ws_.h, ws_.Tb, ws_.hb, ws_.net, ws_.index, ws_.out, ws_.reg);
     check(cudaGetLastError());
-    launch(n, ws_.h, false, false);
-    g_kernel<<<blocks, threads>>>(n, ws_.out, ws_.T, false, pt.d_model_);
+    int dbl = 0;   // réseaux (P, h) des régions sans Newton : toujours en double
+    for (int r = 0; r < 7; ++r)
+        if (model_.net_of_region[r] >= 0 && !(newton_ >> r & 1)) dbl |= 1 << model_.net_of_region[r];
+    launch(ws_, n, ws_.h, precision_ == Precision::Mixed, false, dbl);
+    bound_kernel<<<blocks, threads>>>(pt.d_model_, n, ws_.p, ws_.h, ws_.Tb, ws_.hb, ws_.reg, ws_.out, ws_.T, newton_, ws_.net, ws_.index);
     check(cudaGetLastError());
+    if (newton_) {
+        pt.launch(ws_, n, ws_.T, pt.precision_ == Precision::Mixed, true);
+        newton_kernel<<<blocks, threads>>>(pt.d_model_, n, ws_.p, ws_.h, ws_.Tb, ws_.hb, ws_.reg, ws_.net, ws_.out, ws_.T);
+        check(cudaGetLastError());
+    }
 
     check(cudaMemcpy(T, ws_.T, n * sizeof(double), cudaMemcpyDeviceToHost));
 }

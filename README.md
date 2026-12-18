@@ -8,7 +8,7 @@ Numerical simulations of water and steam require thermodynamics function that ca
 The International Association for the Properties of Water and Steam (IAPWS) did an extensive survey of experimental data and proposed functions aimed at an industrial use in 1997.
 The original [IAPWS-97](https://iapws.org/documents/release/IF97-Rev) functions use polynomials of very large degree. Examples of packages implementing these functions are [CoolProp](https://coolprop.org/) (C++), [FreeSteam](https://github.com/qingfengxia/freesteam)  (C++) and [iapws](https://iapws.readthedocs.io) (Python).  
 We provide a new implementation of these functions based on neural networks to improve the performance. In order to facilitate their use in numerical simulation, the implementation allows pressure-temperature (P,T), pressure-enthalpy (P,h) and density-internal energy (ρ,e) couples as input parameters.  
-We also  provide error and computational time estimates.
+We also  provide error and computational time estimates ([performance](PERFORMANCE.md)).
 
 ## Installation
 

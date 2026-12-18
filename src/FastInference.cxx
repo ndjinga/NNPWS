@@ -128,6 +128,8 @@ void FastInference::load_secondary_from_json_file(const std::string& json_path) 
     f >> root;
 
     const json& models = root.at("models");
+    newton_ = 0;
+    for (int r : root.value("newton", std::vector<int>{})) newton_ |= 1 << r;
     if (!models.contains("0")) { load_from_json_file(json_path, {1,2,3,4,5}); return; }   // PH par régions
 
     regions_map_.clear();
@@ -388,9 +390,45 @@ static int ph_region(double p, double h, const H& h_pt) {
     return h <= h_pt(2, 1073.15) ? 2 : 5;
 }
 
+// T ramené dans la région r choisie en (P, h), pour que le calcul en (P, T) qui suit reste dans cette région
+static double bound(int r, bool vapor, double p, double T) {
+    const double e = 1e-6, Ts = p < Regions_Boundaries::Pc ? Regions_Boundaries::saturation_temperature(p) : 0.0;
+    const bool low = p <= Regions_Boundaries::Ps_623;
+    switch (r) {
+        case 1: return std::min(T, (low ? Ts : 623.15) - e);
+        case 2: return std::clamp(T, (low ? Ts : Regions_Boundaries::boundary_2_3_temperature(p)) + e, 1073.15);
+        case 3: {
+            double lo = 623.15 + e, hi = Regions_Boundaries::boundary_2_3_temperature(p) - e;
+            if (Ts > 623.15) { if (vapor) lo = Ts + e; else hi = Ts - e; }
+            return std::clamp(T, lo, hi);
+        }
+        case 5: return std::max(T, 1073.15 + e);
+        default: return T;
+    }
+}
+
+// Région 3 : côté vapeur si h dépasse l'enthalpie du liquide saturé
+static bool vapor_side(int r, double p, double h, const FastInference& pt) {
+    if (r != 3 || p >= Regions_Boundaries::Pc || p <= Regions_Boundaries::Ps_623) return false;
+    const double T = Regions_Boundaries::saturation_temperature(p) - 1e-6;
+    const FastResult g = pt.compute(3, p, T);
+    return h > g.G - T * g.dG_dT;
+}
+
+// T du réseau (P, h) borné à sa région, puis, si newton_ le demande, corrigé d'un pas de Newton sur h(P, T) du modèle PT
+double FastInference::refine(int r, double p, double h, double T, const FastInference& pt) const {
+    if (r < 1 || r == 4 || r > 5) return T;
+    const bool v = vapor_side(r, p, h, pt);
+    T = bound(r, v, p, T);
+    if (!(newton_ >> r & 1)) return T;
+    const FastResult g = pt.scalar<true>(r, p, T);
+    return bound(r, v, p, T + (h - (g.G - T * g.dG_dT)) / (-T * g.d2G_dT2));
+}
+
 double FastInference::compute_val(double p_real, double h_real, const FastInference& pt) const {
     auto h_pt = [&](int r, double T) { const FastResult g = pt.scalar<false>(r, p_real, T); return g.G - T * g.dG_dT; };
-    auto it = regions_map_.find(regions_map_.count(0) ? 0 : ph_region(p_real, h_real, h_pt));
+    const int region = regions_map_.count(0) ? 0 : ph_region(p_real, h_real, h_pt);
+    auto it = regions_map_.find(region);
     if (it == regions_map_.end() || !it->second.is_valid) {
         throw std::runtime_error("[FastInference] PH model not loaded (region 0)");
     }
@@ -433,7 +471,7 @@ double FastInference::compute_val(double p_real, double h_real, const FastInfere
     }
 
     // output denorm
-    return buf[0] * data.out_std[0] + data.out_mean[0];
+    return refine(region, p_real, h_real, buf[0] * data.out_std[0] + data.out_mean[0], pt);
 }
 
 // T(P, h) de n points : les 3 enthalpies de frontière puis le réseau (P, h), en lot ; NaN hors des régions chargées
@@ -464,7 +502,25 @@ void FastInference::compute_val(int n, const double* p, const double* h, const F
         reg[i] = regions_map_.count(0) ? 0 : ph_region(p[i], h[i], h_pt);
         T[i] = NAN;
     }
-    by_net<0>(regions_map_, n, reg.data(), p, h, [&](int i, auto& o, int b) { T[i] = pt.domain.clamp(o[0][b], pt.domain.T_min, pt.domain.T_max); });
+    by_net<0>(regions_map_, n, reg.data(), p, h, [&](int i, auto& o, int b) { T[i] = o[0][b]; });
+
+    std::vector<char> vap(n);
+    std::vector<int> rn(n, 9);
+#ifdef NNPWS_USE_OPENMP
+    #pragma omp parallel for schedule(static) if (n > B)
+#endif
+    for (int i = 0; i < n; ++i) {
+        const int r = reg[i];
+        if (r < 1 || r == 4 || r > 5 || std::isnan(T[i])) continue;
+        vap[i] = vapor_side(r, p[i], h[i], pt);
+        T[i] = bound(r, vap[i], p[i], T[i]);
+        rn[i] = !(newton_ >> r & 1) ? 9 : r == 3 && vap[i] && pt.regions_map_.count(-3) ? -3 : r;
+    }
+    if (newton_)
+        by_net<2>(pt.regions_map_, n, rn.data(), p, T, [&](int i, auto& o, int b) {
+            T[i] = bound(reg[i], vap[i], p[i], T[i] + (h[i] - (o[0][b] - T[i] * o[2][b])) / (-T[i] * o[4][b]));
+        });
+    for (int i = 0; i < n; ++i) T[i] = pt.domain.clamp(T[i], pt.domain.T_min, pt.domain.T_max);
 }
 
 double RhoEInference::Curve::operator()(double x) const {
